@@ -72,8 +72,34 @@ python tests/test_api.py      # API 端到端测试（RECOMPUTE_DELAY 可调）
 
 - `hints`：存在可行分配，`endpoint_zone`/`zone_endpoints` 给出归属，`hints`
   给出可回填 EndpointSlice 的提示结构，`cross_zone_rate` 为最低跨区速率；
-- `fallback`（`reason=computing|infeasible`）：全体就绪端点均摊，
+- `fallback`（`reason=computing|infeasible|no_traffic`）：全体就绪端点均摊，
   `overloaded` 标出超载端点；`reachable=false` 表示无就绪端点、不可达。
+
+快照中与求解调度相关的字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `generation` | 每次提交（导入/改速率/改容量/切就绪/重置）都会 +1 |
+| `solve_epoch` | 求解谱系，只有速率/就绪态/容量判定真正变化时才推进 |
+| `solve_runs` | **本轮实际启动的求解次数**（重新导入或重置后清零） |
+| `capacity_reused` | 最近一次配置提交是否复用了已有求解（判定未变） |
+| `tiers` | 当前承载档位：每区各分到 n 个端点时（n=1..就绪端点数）的单端点负载 |
+| `hints_generation` | 当前生效 hints 对应的代际 |
+
+## 容量微调复用求解
+
+承载档位指“每个有流量区各分到 n 个端点时，单端点的均摊负载”，
+n 从 1 取到当前就绪端点总数。容量判定沿用它：
+
+- 对每个就绪端点、每个有流量区、每个档位 n，记录“该端点能否承受该负载”
+  （与求解器叶节点使用同一均摊算式与容差）；这组结果构成**容量判定向量**；
+- 只提交 `capacities` 时，比较改动前后的判定向量：
+  - **完全相同**：不启动新求解。已完成的结果直接沿用；在途求解继续使用，
+    落地后照常启用。`generation` 照常 +1，兜底超载提示与负载条按新容量即时重算，
+    试发无需等待求解；
+  - **有任何不同**：停用旧 hints、作废在途求解并重新求解；
+- 只改 `zone_rates` 或切换就绪态：档位/判定基准变化，一律作废并重算；
+- `POST /api/reset` 与重新导入也会推进求解谱系，旧求解的迟到结果直接丢弃。
 
 ## 求解器说明
 
@@ -86,7 +112,9 @@ python tests/test_api.py      # API 端到端测试（RECOMPUTE_DELAY 可调）
 
 ## 代际守卫（generation guard）
 
-- 导入、改速率/容量、切就绪态都会令 `generation += 1` 并清空当前 hints；
+- 导入、改速率/容量、切就绪态都会令 `generation += 1`；其中速率/就绪态/判定
+  变化还会令 `solve_epoch += 1` 并清空当前 hints；
 - 重算运行在**独立 worker 线程的专属事件循环**，不阻塞 Web 请求；
-- 重算结果落库前比对代际：不匹配则计入 `stale_discarded` 并丢弃，
-  保证“旧状态的计算结果迟到也不能启用”。
+- 重算结果落库前比对 `solve_epoch`：不匹配则计入 `stale_discarded` 并丢弃，
+  保证“旧状态/旧判定的计算结果迟到也不能启用”；
+- 纯容量微调若判定不变，`solve_epoch` 不变，因此不会误杀在途或已生效的结果。

@@ -1,10 +1,14 @@
 """演练状态存储：线程安全 + 代际守卫的异步重算。
 
 代际守卫规则（需求重点）：
-- 任何会改变计算输入的操作（导入、改速率/容量、切换就绪态）都会令 generation+1，
-  并立即作废当前 hints；
-- 重算运行在独立 worker 线程的专属事件循环上，完成时只有携带的 generation
-  与当前 generation 相同才落库，迟到的旧结果直接丢弃，不会重新启用旧 hints；
+- 导入、切换就绪态、改速率都会令 generation+1，并立即作废当前 hints；
+- 只改容量时先比较改动前后的「容量判定向量」（每个就绪端点在每个有流量区、
+  每个承载档位下能否承受均摊负载）：
+  * 判定完全相同 => 不启动新求解，沿用已完成或在途的求解结果，
+    已生效 hints 继续用于试发；generation 照常 +1，兜底超载提示用新容量即时重算；
+  * 判定有任何变化 => 与改速率/就绪态一样作废旧结果并重新求解；
+- 重算运行在独立 worker 线程的专属事件循环上，完成时只有携带的求解谱系
+  （epoch）仍是最新才落库，迟到的旧谱系结果直接丢弃；
 - 重算期间 / 无解时，GET 与试发接口一律返回全体就绪端点均摊的兜底路由。
 """
 
@@ -18,8 +22,9 @@ from typing import Dict, List, Optional
 from .importer import initial_state, parse_endpoint_slice
 from .solver import (
     Endpoint,
-    AssignmentPlan,
     ValidationError,
+    capacity_verdict,
+    capacity_tiers,
     fallback_balance,
     plan_to_payload,
     solve_assignment,
@@ -35,12 +40,19 @@ class Store:
         self._lock = threading.Lock()
         self._state: Optional[dict] = None
         self._generation: int = 0
-        # 最近一次成功计算的快照（generation, plan）
-        self._last_plan: Optional[tuple[int, AssignmentPlan]] = None
+        # 求解谱系（epoch）：只有请求速率 / 就绪态 / 判定相关输入真正变化时才推进。
+        # 纯容量微调若判定不变，epoch 不变 => 在途结果仍然可用，已生效 hints 继续有效。
+        self._solve_epoch: int = 0
+        # 最近一次成功计算：{"epoch": int, "generation": int, "plan": plan}
+        self._last_plan: Optional[dict] = None
         self._computing: bool = False
         self._stale_discarded: int = 0
         self._last_solved_generation: Optional[int] = None
         self._last_completed_generation: Optional[int] = None
+        # 本轮实际启动的求解次数（reset / 重新导入 / 判定变化才 +1）
+        self._solve_runs: int = 0
+        # 最近一次容量判定是否被复用（便于页面说明为何没有重新求解）
+        self._capacity_reused: bool = False
 
         # 独立 worker 线程：重算不占用/不依赖 Web 事件循环
         self._worker_loop = asyncio.new_event_loop()
@@ -73,10 +85,25 @@ class Store:
             for e in self._state["endpoints"]
         ]
 
+    def _plan_is_live(self) -> bool:
+        """当前保存的求解结果是否仍代表最新输入。
+
+        判定依据是求解谱系 epoch：纯容量微调若判定不变，epoch 不变，
+        在途/已完成的求解都继续有效；速率、就绪态或判定一变 epoch 推进，
+        旧结果即刻作废。
+        """
+        return (
+            self._last_plan is not None
+            and self._last_plan["epoch"] == self._solve_epoch
+            and not self._computing
+        )
+
     def _effective_route(self) -> dict:
         """当前应生效的路由：有效 hints 或兜底均摊。"""
-        if self._last_plan is not None and self._last_plan[0] == self._generation:
-            return plan_to_payload(self._last_plan[1], self._build_endpoints())
+        if self._plan_is_live():
+            plan = self._last_plan["plan"]
+            # 用最新容量生成 payload：兜底超载提示与负载条即时反映新容量
+            return plan_to_payload(plan, self._build_endpoints())
 
         if self._computing:
             reason = "computing"
@@ -94,15 +121,22 @@ class Store:
         if self._state is None:
             return {"loaded": False}
         route = self._effective_route()
+        live = self._plan_is_live()
         return {
             "loaded": True,
             "generation": self._generation,
+            "solve_epoch": self._solve_epoch,
             "computing": self._computing,
             "stale_discarded": self._stale_discarded,
             "last_solved_generation": self._last_solved_generation,
             "last_completed_generation": self._last_completed_generation,
-            "hints_active": self._last_plan is not None
-            and self._last_plan[0] == self._generation,
+            "hints_active": live,
+            "hints_generation": self._last_plan["generation"] if live else None,
+            "solve_runs": self._solve_runs,
+            "capacity_reused": self._capacity_reused,
+            "tiers": capacity_tiers(
+                dict(self._state["zone_rates"]), self._build_endpoints()
+            ),
             "zones": list(self._state["zones"]),
             "zone_rates": dict(self._state["zone_rates"]),
             "endpoints": [dict(e) for e in self._state["endpoints"]],
@@ -111,7 +145,9 @@ class Store:
 
     # ---------- 异步求解（worker 线程执行） ----------
 
-    async def _recompute(self, generation: int, rates: dict, endpoints: List[Endpoint]) -> None:
+    async def _recompute(
+        self, epoch: int, rates: dict, endpoints: List[Endpoint]
+    ) -> None:
         try:
             await asyncio.sleep(RECOMPUTE_DELAY)  # 模拟真实重算耗时
             plan = await asyncio.to_thread(solve_assignment, rates, endpoints)
@@ -119,29 +155,39 @@ class Store:
             plan = None
 
         with self._lock:
-            if generation != self._generation:
-                # 旧代际的迟到结果：直接丢弃，绝不启用旧 hints
+            if epoch != self._solve_epoch or self._state is None:
+                # 旧求解谱系的迟到结果：直接丢弃，绝不启用旧 hints
                 self._stale_discarded += 1
                 return
             self._computing = False
-            self._last_completed_generation = generation
+            self._last_completed_generation = self._generation
             if plan is not None:
-                self._last_plan = (generation, plan)
-                self._last_solved_generation = generation
+                self._last_plan = {
+                    "epoch": epoch,
+                    "generation": self._generation,
+                    "plan": plan,
+                }
+                self._last_solved_generation = self._generation
             else:
                 self._last_plan = None  # 无解：hints 停用，走兜底
 
-    async def _invalidate_and_schedule(self) -> None:
-        """作废当前 hints 并把新一代际的重算投递到 worker 线程。"""
-        self._generation += 1
-        self._last_plan = None
-        self._computing = True
-        gen = self._generation
+    def _schedule(self, epoch: int) -> None:
+        """把指定谱系的求解投递到 worker 线程（须持锁调用）。"""
         rates = dict(self._state["zone_rates"])
         endpoints = self._build_endpoints()
+        self._solve_runs += 1
         asyncio.run_coroutine_threadsafe(
-            self._recompute(gen, rates, endpoints), self._worker_loop
+            self._recompute(epoch, rates, endpoints), self._worker_loop
         )
+
+    def _invalidate_and_schedule(self) -> None:
+        """作废当前 hints 与在途求解，启动新一代求解谱系（须持锁调用）。"""
+        self._generation += 1
+        self._solve_epoch += 1
+        self._last_plan = None
+        self._computing = True
+        self._capacity_reused = False
+        self._schedule(self._solve_epoch)
 
     # ---------- 业务操作 ----------
 
@@ -153,7 +199,8 @@ class Store:
             self._stale_discarded = 0
             self._last_solved_generation = None
             self._last_completed_generation = None
-            await self._invalidate_and_schedule()
+            self._solve_runs = 0
+            self._invalidate_and_schedule()  # 推进谱系，作废重新导入前的在途求解
         return self.snapshot()
 
     async def update_config(
@@ -164,24 +211,67 @@ class Store:
         with self._lock:
             if self._state is None:
                 raise ValidationError("尚未导入 EndpointSlice")
+
+            rates_changed = False
             if zone_rates is not None:
                 for z, rate in zone_rates.items():
                     if z not in self._state["zone_rates"]:
                         raise ValidationError(f"未知来源区: {z}")
                     if not isinstance(rate, (int, float)) or rate < 0:
                         raise ValidationError(f"区 {z} 的速率必须是非负数")
+                    if float(rate) != self._state["zone_rates"][z]:
+                        rates_changed = True
                     self._state["zone_rates"][z] = float(rate)
+
+            # 改动前的容量判定基准（就绪端点 + 旧容量 + 新速率）。
+            # 只有本次不涉及速率变化时才有复用意义。
+            before_verdict = (
+                capacity_verdict(
+                    dict(self._state["zone_rates"]), self._build_endpoints()
+                )
+                if capacities is not None and not rates_changed
+                else None
+            )
+
+            caps_changed = False
             if capacities is not None:
                 ids = {e["id"] for e in self._state["endpoints"]}
+                # 先全部校验，避免部分端点被改写后才发现非法输入
                 for eid, cap in capacities.items():
                     if eid not in ids:
                         raise ValidationError(f"未知端点: {eid}")
                     if not isinstance(cap, (int, float)) or cap < 0:
                         raise ValidationError(f"端点 {eid} 的承载上限必须是非负数")
+                for eid, cap in capacities.items():
                     for e in self._state["endpoints"]:
-                        if e["id"] == eid:
+                        if e["id"] == eid and float(cap) != e["capacity"]:
+                            caps_changed = True
                             e["capacity"] = float(cap)
-            await self._invalidate_and_schedule()
+
+            if rates_changed:
+                # 速率变了：档位全部重算，作废旧结果并重新求解
+                self._capacity_reused = False
+                self._invalidate_and_schedule()
+                return self.snapshot()
+            if not caps_changed:
+                # 容量没实际变化（或请求里只有同值）：保持现状，不触发重算
+                self._capacity_reused = False
+                return self.snapshot()
+
+            after_verdict = capacity_verdict(
+                dict(self._state["zone_rates"]), self._build_endpoints()
+            )
+            if before_verdict == after_verdict:
+                # 判定完全相同：不启动新求解，沿用已完成/在途的求解；
+                # 代际照常推进，兜底超载提示按新容量即时重算。
+                # 在途求解落地后由 _effective_route 用 _build_endpoints 生成 payload，
+                # 因此新容量会立即反映在超载标记上。
+                self._generation += 1
+                self._capacity_reused = True
+                if not self._computing and self._last_plan is not None:
+                    self._last_plan["generation"] = self._generation
+            else:
+                self._invalidate_and_schedule()
         return self.snapshot()
 
     async def set_ready(self, endpoint_id: str, ready: bool) -> dict:
@@ -197,18 +287,21 @@ class Store:
                 return self.snapshot()  # 状态未变，不触发重算
             target["ready"] = bool(ready)
             # 就绪状态一变：立即停用旧 hints 并重新计算
-            await self._invalidate_and_schedule()
+            self._invalidate_and_schedule()
         return self.snapshot()
 
     async def reset(self) -> None:
         with self._lock:
             self._state = None
             self._generation = 0
+            self._solve_epoch += 1  # 作废在途求解，迟到结果一律丢弃
             self._last_plan = None
             self._computing = False
             self._stale_discarded = 0
             self._last_solved_generation = None
             self._last_completed_generation = None
+            self._solve_runs = 0
+            self._capacity_reused = False
 
     # ---------- 试发请求 ----------
 

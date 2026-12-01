@@ -6,6 +6,7 @@
 
 import os
 import sys
+import time
 
 os.environ["RECOMPUTE_DELAY"] = "0.35"  # 让“重算中”窗口可被观测
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -163,5 +164,113 @@ check(all(v == 0 for v in s["route"]["endpoint_load"].values()), "无流量时�
 # 11. reset
 client.post("/api/reset")
 check(client.get("/api/state").json() == {"loaded": False}, "重置后回到空状态")
+
+# ------------------------------------------------------------------
+# 12. 新增能力：容量同档微调复用求解 / 求解次数 / 迟到结果丢弃
+# ------------------------------------------------------------------
+SLICE2 = {
+    "apiVersion": "discovery.k8s.io/v1",
+    "kind": "EndpointSlice",
+    "metadata": {"name": "cap-demo"},
+    "addressType": "IPv4",
+    "endpoints": [
+        {"addresses": ["10.0.1.11"], "zone": "zone-a", "conditions": {"ready": True}},
+        {"addresses": ["10.0.1.12"], "zone": "zone-a", "conditions": {"ready": True}},
+        {"addresses": ["10.0.2.21"], "zone": "zone-b", "conditions": {"ready": True}},
+        {"addresses": ["10.0.3.31"], "zone": "zone-c", "conditions": {"ready": True}},
+    ],
+    "ports": [{"port": 8080}],
+}
+
+client.post("/api/import", json=SLICE2)
+s = wait_idle()
+check(s["solve_runs"] == 1, "导入后本轮实际启动 1 次求解")
+base_gen = s["generation"]
+base_hints = s["route"]["endpoint_zone"]
+check(s["hints_active"] is True, "导入求解完成，hints 已生效")
+
+# 12a. 同档连改：容量只在「都远超负载」的区间上调，判定不变 => 复用求解
+#      每端点负载 = 50/2 = 25 或 50/1 = 50；全部容量 400/300 都远超 => 判定相同
+for cap in (400.0, 350.0, 300.0):
+    r = client.post("/api/config", json={"capacities": {eid: cap for eid in base_hints}})
+    s_cfg = r.json()
+    check(s_cfg["capacity_reused"] is True, f"容量同档连改 {cap} 复用求解")
+    check(s_cfg["computing"] is False, "容量判定不变时不进入重算中")
+    check(s_cfg["hints_active"] is True, "已生效 hints 继续有效")
+    check(s_cfg["solve_runs"] == 1, f"同档连改 {cap} 后求解次数仍为 1")
+    check(s_cfg["route"]["mode"] == "hints", "试发前路由仍是 hints")
+    check(s_cfg["route"]["endpoint_zone"] == base_hints, "复用求解的分配结果不变")
+    check(s_cfg["generation"] > base_gen, "容量提交照常推进代际")
+    base_gen = s_cfg["generation"]
+
+# 复用期间试发无需等待求解：hints 立刻可用
+r = client.post("/api/simulate", json={"source_zone": "zone-a", "count": 8})
+sim = r.json()
+check(sim["mode"] == "hints" and sim["reachable"] is True, "同档改容量后试发直接用 hints")
+
+# 12b. 越界：把某个端点容量压到低于其负载，判定变化 => 重新求解
+#      zone-a 两个端点各承载 25，压到 10 必然越界
+r = client.post("/api/config", json={"capacities": {"10.0.1.11": 10.0}})
+s_over = r.json()
+check(s_over["capacity_reused"] is False, "容量判定变化时不复用求解")
+check(s_over["computing"] is True and s_over["hints_active"] is False,
+      "判定变化后旧 hints 立即停用")
+over_gen = s_over["generation"]
+s = wait_idle()
+check(s["generation"] == over_gen, "稳定在越界后的最新代际")
+check(s["solve_runs"] == 2, "判定变化触发第 2 次求解")
+check(s["route"]["mode"] == "fallback" and s["route"]["reason"] == "infeasible",
+      "越界后判定无解并走兜底")
+check("10.0.1.11" in s["route"]["overloaded"], "越界端点被标记超载")
+
+# 12c. 越界后的迟到结果：一次越界改容量触发在途求解，在途期间再次越界改，
+#      上一次的结果迟到后必须丢弃，最终只采用最新一代。
+#      当前 a11=10（n=1 负载 50 越界、n=2 负载 25 越界），改到 30 使 n=2 档变为可行
+r = client.post("/api/config", json={"capacities": {"10.0.1.11": 30.0}})
+mid = r.json()
+check(mid["computing"] is True, "越界容量变化进入重算（第 3 次求解）")
+# 在途期间再改到 20，再次跨过 n=2 档边界 => 第 4 次求解，第三次结果迟到作废
+mid2 = client.post("/api/config", json={"capacities": {"10.0.1.11": 20.0}}).json()
+check(mid2["solve_runs"] == 4, "在途期间再次越界改容量启动第 4 次求解")
+final_gen = mid2["generation"]
+s = wait_idle()
+check(s["stale_discarded"] >= 1, "越界后的迟到结果被丢弃")
+check(s["last_completed_generation"] == final_gen, "最终完成的是最新代际的求解")
+check(s["solve_runs"] == 4, "第四次求解计数正确")
+check(s["route"]["mode"] == "fallback" and s["route"]["reason"] == "infeasible",
+      "20 的容量仍无法承载任何来源区负载，判定无解")
+
+# 12d. 重新导入作废旧求解：导入后立刻再导入，旧谱系结果迟到必须丢弃
+client.post("/api/import", json=SLICE2)  # 先起一个求解
+mid = client.post("/api/import", json=SLICE2).json()
+reimport_gen = mid["generation"]
+check(mid["solve_runs"] == 1, "重新导入后本轮求解计数从 1 开始")
+s = wait_idle()
+check(s["stale_discarded"] >= 1, "重新导入使上一次在途求解作废")
+check(s["last_completed_generation"] == reimport_gen, "重新导入后只采用新谱系结果")
+
+# 12e. reset 也作废旧求解
+client.post("/api/import", json=SLICE2)  # 起一个求解
+client.post("/api/reset")
+time.sleep(0.5)  # 等旧求解跑完
+check(client.get("/api/state").json() == {"loaded": False}, "重置后旧求解不会复活状态")
+
+# 12f. 在途求解同样可被同档容量微调沿用：导入后求解未完成时改容量，
+#      判定不变 => 不另起求解，等待同一个在途求解落地即可。
+client.post("/api/import", json=SLICE2)
+s = client.get("/api/state").json()
+check(s["computing"] is True and s["solve_runs"] == 1, "导入即起第 1 次求解且在途")
+r = client.post("/api/config", json={"capacities": {eid: 400.0 for eid in base_hints}})
+s_mid = r.json()
+check(s_mid["capacity_reused"] is True, "在途求解被同档容量微调沿用")
+check(s_mid["computing"] is True, "仍处于同一在途求解中")
+check(s_mid["solve_runs"] == 1, "在途复用不额外启动求解")
+in_flight_gen = s_mid["generation"]
+s = wait_idle()
+check(s["generation"] == in_flight_gen, "在途求解落地后停留在推进后的代际")
+check(s["hints_active"] is True, "在途求解的结果被启用")
+check(s["solve_runs"] == 1, "全程只启动 1 次求解")
+check(s["route"]["overloaded"] == [],
+      "新容量 400 下 hints 负载全部在容量内，无超载标记")
 
 print("\n全部 API 测试通过")

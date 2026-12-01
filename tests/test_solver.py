@@ -9,7 +9,13 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.solver import Endpoint, fallback_balance, solve_assignment  # noqa: E402
+from app.solver import (  # noqa: E402
+    Endpoint,
+    capacity_tiers,
+    capacity_verdict,
+    fallback_balance,
+    solve_assignment,
+)
 
 
 def ep(eid, zone, cap=100.0, ready=True):
@@ -100,6 +106,49 @@ def test_fallback_unreachable_without_ready_endpoints():
     fb = fallback_balance({"A": 100.0}, [ep("a1", "A", ready=False)], "computing")
     assert fb["reachable"] is False
     assert fb["endpoint_load"] == {}
+
+
+def test_capacity_tiers_span_one_to_ready_count():
+    """档位从 n=1 取到就绪端点总数，每档是各区速率的 1/n。"""
+    eps = [ep("a1", "A"), ep("b1", "B"), ep("c1", "C", ready=False)]
+    tiers = capacity_tiers({"A": 100.0, "B": 50.0, "C": 999.0}, eps)
+    # 就绪端点 2 个 => 2 档；C 速率为正但只有 0 个就绪端点也应参与（就绪数决定档数）
+    assert len(tiers) == 2
+    assert tiers[0] == {"A": 100.0, "B": 50.0, "C": 999.0}
+    assert tiers[1] == {"A": 50.0, "B": 25.0, "C": 499.5}
+
+
+def test_capacity_tiers_empty_without_ready_or_traffic():
+    assert capacity_tiers({"A": 0.0}, [ep("a1", "A")]) == []
+    assert capacity_tiers({"A": 10.0}, [ep("a1", "A", ready=False)]) == []
+
+
+def test_capacity_verdict_unchanged_by_irrelevant_capacity_change():
+    """容量改在「不参与任何判定」的区间时，判定向量不变。"""
+    eps_lo = [ep("a1", "A", cap=10.0), ep("b1", "B", cap=10.0)]
+    eps_hi = [ep("a1", "A", cap=9.0), ep("b1", "B", cap=10.0)]
+    # 2 个就绪端点，档位 n=1(每区 100) / n=2(每区 50)；a1 两个档位都超 10 => 改 10->9 不改变判定
+    assert capacity_verdict({"A": 100.0, "B": 100.0}, eps_lo) == capacity_verdict(
+        {"A": 100.0, "B": 100.0}, eps_hi
+    )
+
+
+def test_capacity_verdict_changes_across_threshold():
+    """容量跨过某档边界时判定向量必须变化（触发重新求解）。"""
+    eps_lo = [ep("a1", "A", cap=40.0), ep("b1", "B", cap=200.0)]
+    eps_hi = [ep("a1", "A", cap=60.0), ep("b1", "B", cap=200.0)]
+    assert capacity_verdict({"A": 100.0, "B": 100.0}, eps_lo) != capacity_verdict(
+        {"A": 100.0, "B": 100.0}, eps_hi
+    )
+
+
+def test_capacity_verdict_ignores_unready_endpoints():
+    eps = [ep("a1", "A", cap=10.0), ep("b1", "B", cap=200.0, ready=False)]
+    v1 = capacity_verdict({"A": 100.0, "B": 100.0}, eps)
+    v2 = capacity_verdict(
+        {"A": 100.0, "B": 100.0}, [ep("a1", "A", cap=10.0), ep("b1", "B", cap=999.0, ready=False)]
+    )
+    assert v1 == v2  # 未就绪端点容量不参与判定
 
 
 def _run_all():

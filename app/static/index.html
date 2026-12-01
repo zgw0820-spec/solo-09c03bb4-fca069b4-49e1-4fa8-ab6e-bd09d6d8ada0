@@ -206,7 +206,7 @@ function schedulePoll() {
 
 function renderBanner(s) {
   const r = s.route;
-  const meta = `<span class="meta">代际 gen=${s.generation} · 已丢弃迟到结果 ${s.stale_discarded} 次 · ${s.computing ? "求解中…" : "空闲"}</span>`;
+  const meta = `<span class="meta">代际 gen=${s.generation} · 本轮求解 <b>${s.solve_runs}</b> 次 · 已丢弃迟到结果 ${s.stale_discarded} 次 · ${s.computing ? "求解中…" : "空闲"}</span>`;
   if (!r.reachable) {
     return `<div class="banner unreachable"><span class="badge red">不可达</span>
       <span>当前没有任何就绪端点，全部请求无法送达。</span>${meta}</div>`;
@@ -345,15 +345,28 @@ function render(s) {
 async function applyRates() {
   const rates = {};
   document.querySelectorAll(".rateInput").forEach(i => { rates[i.dataset.zone] = Number(i.value); });
-  try { render(await api("/api/config", { method: "POST", body: JSON.stringify({ zone_rates: rates }) })); toast("已应用新速率，旧 hints 停用，重新求解中", true); }
+  try {
+    const s = await api("/api/config", { method: "POST", body: JSON.stringify({ zone_rates: rates }) });
+    render(s);
+    toast(s.computing ? "已应用新速率，旧 hints 停用，重新求解中" : "速率未实际变化，无需重新求解", true);
+  }
   catch (e) { toast(e.message); }
 }
 
 async function applyCaps() {
   const caps = {};
   document.querySelectorAll(".capInput").forEach(i => { caps[i.dataset.ep] = Number(i.value); });
-  try { render(await api("/api/config", { method: "POST", body: JSON.stringify({ capacities: caps }) })); toast("已应用新容量，旧 hints 停用，重新求解中", true); }
-  catch (e) { toast(e.message); }
+  try {
+    const s = await api("/api/config", { method: "POST", body: JSON.stringify({ capacities: caps }) });
+    render(s);
+    if (s.capacity_reused) {
+      toast("容量判定未变：沿用本次求解结果，已生效 hints 继续用于试发", true);
+    } else if (s.computing) {
+      toast("容量判定变化，旧 hints 停用，重新求解中", true);
+    } else {
+      toast("容量未实际变化，无需重新求解", true);
+    }
+  } catch (e) { toast(e.message); }
 }
 
 async function toggleReady(eid, ready, cb) {

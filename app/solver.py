@@ -186,6 +186,46 @@ def fallback_balance(
     return result
 
 
+def capacity_tiers(
+    zone_rates: Dict[str, float], endpoints: List[Endpoint]
+) -> List[Dict[str, float]]:
+    """承载档位：第 n 档 = 每个有流量区各分到 n 个端点时的单端点均摊负载。
+
+    n 从 1 取到 *当前就绪端点总数*（每区最多也就只能分到这么多端点）。
+    返回按 n 升序排列的 ``{zone: 均摊负载}`` 列表；无流量时返回空列表。
+    """
+    ready_count = sum(1 for e in endpoints if e.ready)
+    active = [z for z, r in zone_rates.items() if r > 0]
+    if ready_count <= 0 or not active:
+        return []
+    return [
+        {z: zone_rates[z] / n for z in active}
+        for n in range(1, ready_count + 1)
+    ]
+
+
+def capacity_verdict(
+    zone_rates: Dict[str, float], endpoints: List[Endpoint]
+) -> tuple:
+    """把全部容量判定压成一个可比较的判定向量。
+
+    对每个 *就绪端点*、每个 *有流量区*、每个承载档位 n（1..就绪端点数），
+    记录“该端点能否承受该区在第 n 档下的均摊负载”。
+    两套容量得到的判定向量相同，就说明求解过程中任意叶节点的容量约束
+    检查结果完全一致，可以沿用旧的求解结果。
+    """
+    ready = sorted((e for e in endpoints if e.ready), key=lambda e: e.id)
+    tiers = capacity_tiers(zone_rates, endpoints)
+    if not ready or not tiers:
+        return ()
+    verdict = []
+    for e in ready:
+        for n, tier in enumerate(tiers, start=1):
+            for z, load in tier.items():  # 与求解器叶节点同一均摊算式
+                verdict.append((e.id, z, n, load <= e.capacity + 1e-9))
+    return tuple(verdict)
+
+
 def plan_to_payload(plan: AssignmentPlan, endpoints: List[Endpoint]) -> dict:
     """把 AssignmentPlan 转成 API 响应结构。"""
     ezone = {e.id: e.zone for e in endpoints}
